@@ -1,251 +1,204 @@
 import streamlit as st
-from ultralytics import YOLO
-from PIL import Image, ImageSequence
 import cv2
-import tempfile
 import numpy as np
+import tempfile
+import pandas as pd
 from collections import Counter
+from ultralytics import YOLO
+import time
 
 # ---------------- CONFIG ----------------
 
-st.set_page_config(page_title="Jewellery AI Detector", layout="wide")
-st.title("💎 Jewellery AI Detection Dashboard")
+st.set_page_config(page_title="ERP YOLOv10 Tracker", layout="wide")
+st.title("📦 ERP AI Object Tracking — YOLOv10")
 
-model = YOLO("yolov8n.pt")
+# Session state
+if "global_counts" not in st.session_state:
+    st.session_state.global_counts = Counter()
 
-# ---------------- SESSION STORAGE ----------------
+# Load YOLOv10 model
+@st.cache_resource
+def load_model():
+    # choose: yolov10n / s / m / l depending on power
+    return YOLO("yolov10n.pt")
 
-if "summary" not in st.session_state:
-    st.session_state.summary = Counter()
+model = load_model()
 
-if "unique_ids" not in st.session_state:
-    st.session_state.unique_ids = set()
-
-if "stop" not in st.session_state:
-    st.session_state.stop = False
-
-# ---------------- CONTROLS ----------------
+# ---------------- UI ----------------
 
 col1, col2 = st.columns(2)
 
 with col1:
-    process = st.button("🚀 Submit & Process")
+    mode = st.radio(
+        "Counting Mode:",
+        ["Conveyor Mode (count repeats)", "Shelf Mode (unique inventory)"]
+    )
 
 with col2:
-    if st.button("🛑 Stop"):
-        st.session_state.stop = True
+    if st.button("🔄 Reset Dashboard"):
+        st.session_state.global_counts = Counter()
+        st.success("Dashboard reset")
 
-if st.button("🔄 Reset Dashboard"):
-    st.session_state.summary = Counter()
-    st.session_state.unique_ids = set()
-    st.success("Dashboard cleared")
-
-# ---------------- MODE SELECT ----------------
-
-modes = st.multiselect(
-    "Select input type:",
-    ["Image Snapshot", "Video / Live Scan"]
+FRAME_SKIP = st.slider(
+    "Video speed optimization (frame skip)",
+    min_value=1,
+    max_value=5,
+    value=2
 )
 
-uploaded_img = None
-uploaded_vid = None
+files = st.file_uploader(
+    "Upload images/videos",
+    accept_multiple_files=True,
+    type=["jpg", "jpeg", "png", "mp4", "mov", "avi"]
+)
 
-if "Image Snapshot" in modes:
-    uploaded_img = st.file_uploader(
-        "Upload Image",
-        type=["jpg", "png", "jpeg"],
-        key="img"
+# ---------------- IMAGE PROCESS ----------------
+
+def process_image(file):
+
+    image = cv2.imdecode(np.frombuffer(file.read(), np.uint8), 1)
+
+    results = model.track(
+        image,
+        persist=True,
+        conf=0.4,
+        iou=0.5
     )
 
-if "Video / Live Scan" in modes:
-    uploaded_vid = st.file_uploader(
-        "Upload Video / GIF",
-        type=["mp4", "avi", "mov", "gif"],
-        key="vid"
-    )
+    counts = Counter()
 
-# ======================================================
-# IMAGE PROCESSING
-# ======================================================
-
-def process_image(uploaded):
-
-    counter = Counter()
-
-    image = Image.open(uploaded)
-    results = model(image, conf=0.4)
-
-    annotated = results[0].plot()
-    st.image(annotated, caption="Detected Image")
-
-    if results[0].boxes:
-
-        classes = results[0].boxes.cls.tolist()
-        names = model.names
-
-        for c in classes:
-            counter[names[int(c)]] += 1
-
-    return counter
-
-
-# ======================================================
-# GIF PROCESSING
-# ======================================================
-
-def process_gif(uploaded):
-
-    counter = Counter()
-    unique_ids = set()
-
-    gif = Image.open(uploaded)
-
-    frame_window = st.empty()
-
-    for i, frame in enumerate(ImageSequence.Iterator(gif)):
-
-        if st.session_state.stop:
-            break
-
-        # skip frames for performance
-        if i % 3 != 0:
-            continue
-
-        frame = np.array(frame.convert("RGB"))
-        frame = cv2.resize(frame, (640, 480))
-
-        results = model.track(frame, persist=True, conf=0.4)
-
-        annotated = results[0].plot()
-        frame_window.image(annotated, channels="BGR")
+    if results[0].boxes.id is not None:
 
         boxes = results[0].boxes
+        ids = boxes.id.cpu().numpy()
+        classes = boxes.cls.cpu().numpy()
 
-        if boxes and boxes.id is not None:
+        seen = set()
 
-            ids = boxes.id.tolist()
-            classes = boxes.cls.tolist()
-            names = model.names
+        for obj_id, cls in zip(ids, classes):
 
-            for obj_id, cls in zip(ids, classes):
+            label = model.names[int(cls)]
 
-                if obj_id not in unique_ids:
-                    unique_ids.add(obj_id)
-                    counter[names[int(cls)]] += 1
+            if mode.startswith("Shelf"):
+                if obj_id not in seen:
+                    counts[label] += 1
+                    seen.add(obj_id)
+            else:
+                counts[label] += 1
 
-    return counter, unique_ids
+    st.session_state.global_counts.update(counts)
 
+    annotated = results[0].plot()
+    st.image(annotated, channels="BGR", caption=file.name)
 
-# ======================================================
-# VIDEO PROCESSING
-# ======================================================
+    return counts
 
-def process_video(uploaded):
+# ---------------- VIDEO PROCESS ----------------
 
-    counter = Counter()
-    unique_ids = set()
+def process_video(file):
 
-    tfile = tempfile.NamedTemporaryFile(delete=False)
-    tfile.write(uploaded.read())
+    temp = tempfile.NamedTemporaryFile(delete=False)
+    temp.write(file.read())
 
-    cap = cv2.VideoCapture(tfile.name)
-    frame_window = st.empty()
+    cap = cv2.VideoCapture(temp.name)
 
-    frame_count = 0
+    frame_area = st.empty()
+    progress = st.progress(0)
+
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    frame_no = 0
+
+    unique_tracker = set()
+    counts = Counter()
 
     while cap.isOpened():
-
-        if st.session_state.stop:
-            break
 
         ret, frame = cap.read()
         if not ret:
             break
 
-        frame_count += 1
+        frame_no += 1
 
-        # skip frames for speed
-        if frame_count % 3 != 0:
+        if frame_no % FRAME_SKIP != 0:
             continue
 
-        frame = cv2.resize(frame, (640, 480))
+        results = model.track(
+            frame,
+            persist=True,
+            conf=0.4,
+            iou=0.5
+        )
 
-        results = model.track(frame, persist=True, conf=0.4)
+        if results[0].boxes.id is not None:
 
-        annotated = results[0].plot()
-        frame_window.image(annotated, channels="BGR")
-
-        boxes = results[0].boxes
-
-        if boxes and boxes.id is not None:
-
-            ids = boxes.id.tolist()
-            classes = boxes.cls.tolist()
-            names = model.names
+            boxes = results[0].boxes
+            ids = boxes.id.cpu().numpy()
+            classes = boxes.cls.cpu().numpy()
 
             for obj_id, cls in zip(ids, classes):
 
-                if obj_id not in unique_ids:
-                    unique_ids.add(obj_id)
-                    counter[names[int(cls)]] += 1
+                label = model.names[int(cls)]
+
+                if mode.startswith("Shelf"):
+                    if obj_id not in unique_tracker:
+                        counts[label] += 1
+                        unique_tracker.add(obj_id)
+                else:
+                    counts[label] += 1
+
+        annotated = results[0].plot()
+        frame_area.image(annotated, channels="BGR")
+
+        if total_frames > 0:
+            progress.progress(min(frame_no / total_frames, 1.0))
 
     cap.release()
 
-    return counter, unique_ids
+    st.session_state.global_counts.update(counts)
 
+    return counts
 
-# ======================================================
-# PROCESS PIPELINE
-# ======================================================
+# ---------------- MAIN LOOP ----------------
 
-if process:
+if files:
 
-    st.session_state.stop = False
+    for file in files:
 
-    # -------- IMAGE --------
+        st.divider()
+        st.subheader(f"Processing: {file.name}")
 
-    if uploaded_img:
+        start = time.time()
 
-        st.subheader("🖼 Processing Image")
-        img_result = process_image(uploaded_img)
-        st.session_state.summary.update(img_result)
-
-    # -------- VIDEO / GIF --------
-
-    if uploaded_vid:
-
-        st.subheader("🎥 Processing Video/GIF")
-
-        if uploaded_vid.type == "image/gif":
-
-            vid_result, ids = process_gif(uploaded_vid)
-
+        if file.type.startswith("image"):
+            counts = process_image(file)
         else:
+            counts = process_video(file)
 
-            vid_result, ids = process_video(uploaded_vid)
+        st.write("File counts:", dict(counts))
+        st.success(f"Completed in {round(time.time() - start, 2)} sec")
 
-        st.session_state.summary.update(vid_result)
-        st.session_state.unique_ids.update(ids)
+# ---------------- DASHBOARD ----------------
 
-    st.success("✅ Processing complete")
+st.divider()
+st.header("📊 ERP Dashboard")
 
+if st.session_state.global_counts:
 
-# ======================================================
-# DASHBOARD
-# ======================================================
+    df = pd.DataFrame(
+        st.session_state.global_counts.items(),
+        columns=["Object", "Total Count"]
+    ).sort_values("Total Count", ascending=False)
 
-st.sidebar.title("📊 Inventory Dashboard")
+    st.dataframe(df, use_container_width=True)
 
-if st.session_state.summary:
+    csv = df.to_csv(index=False).encode()
 
-    for obj, qty in st.session_state.summary.items():
-        st.sidebar.write(f"{obj} → {qty}")
-
-    if st.session_state.unique_ids:
-        st.sidebar.write("---")
-        st.sidebar.write(
-            f"👥 Unique tracked → {len(st.session_state.unique_ids)}"
-        )
+    st.download_button(
+        "⬇ Export CSV",
+        csv,
+        "erp_counts.csv",
+        "text/csv"
+    )
 
 else:
-    st.sidebar.write("No detections yet.")
+    st.info("Upload files to start tracking.")
